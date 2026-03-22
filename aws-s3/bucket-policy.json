@@ -1,0 +1,55 @@
+{
+  "_comment": "S3 bucket resource policy. Apply to your S3 bucket after creating the CloudFront OAC.",
+  "_instructions": [
+    "Replace my-app-production with your S3 bucket name.",
+    "Replace 123456789012 with your AWS Account ID.",
+    "Replace EXXXXXXXXXXXXXXXXX with your CloudFront Distribution ID.",
+    "",
+    "Apply via:",
+    "  aws s3api put-bucket-policy \\",
+    "    --bucket my-app-production \\",
+    "    --policy file://bucket-policy.json",
+    "",
+    "IMPORTANT: The bucket must have Block Public Access enabled (all 4 settings ON).",
+    "CloudFront accesses the bucket via OAC — no public bucket policy is needed or wanted.",
+    "",
+    "The deploy role (spa-deploy-role) is granted direct s3:PutObject via its IAM policy.",
+    "CloudFront gets s3:GetObject via this bucket policy."
+  ],
+
+  "Version": "2012-10-17",
+  "Statement": [
+
+    {
+      "Sid": "AllowCloudFrontOACGetObject",
+      "Effect": "Allow",
+      "Principal": {
+        "Service": "cloudfront.amazonaws.com"
+      },
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::my-app-production/*",
+      "Condition": {
+        "StringEquals": {
+          "AWS:SourceArn": "arn:aws:cloudfront::123456789012:distribution/EXXXXXXXXXXXXXXXXX"
+        }
+      }
+    },
+
+    {
+      "Sid": "DenyNonHTTPS",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": "s3:*",
+      "Resource": [
+        "arn:aws:s3:::my-app-production",
+        "arn:aws:s3:::my-app-production/*"
+      ],
+      "Condition": {
+        "Bool": {
+          "aws:SecureTransport": "false"
+        }
+      }
+    }
+
+  ]
+}

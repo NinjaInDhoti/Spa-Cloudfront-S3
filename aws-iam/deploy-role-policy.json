@@ -1,0 +1,82 @@
+{
+  "_comment": "IAM permissions policy for spa-deploy-role. Attach to the role after creation.",
+  "_principle": "Least privilege — only the exact actions required for SPA deployment.",
+  "_instructions": [
+    "Replace 123456789012 with your AWS Account ID.",
+    "Replace my-app-production with your actual S3 bucket name.",
+    "Replace EXXXXXXXXXXXXXXXXX with your CloudFront Distribution ID.",
+    "Apply via: aws iam put-role-policy --role-name spa-deploy-role --policy-name spa-deploy-policy --policy-document file://deploy-role-policy.json"
+  ],
+
+  "Version": "2012-10-17",
+  "Statement": [
+
+    {
+      "Sid": "S3ListBucket",
+      "Effect": "Allow",
+      "Action": [
+        "s3:ListBucket",
+        "s3:GetBucketLocation"
+      ],
+      "Resource": "arn:aws:s3:::my-app-production",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestedRegion": "us-east-1"
+        }
+      }
+    },
+
+    {
+      "Sid": "S3ReadWriteObjects",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject",
+        "s3:PutObject",
+        "s3:DeleteObject",
+        "s3:GetObjectAcl",
+        "s3:PutObjectAcl"
+      ],
+      "Resource": "arn:aws:s3:::my-app-production/*"
+    },
+
+    {
+      "Sid": "S3PutObjectMetadata",
+      "Effect": "Allow",
+      "Action": [
+        "s3:PutObjectTagging",
+        "s3:GetObjectTagging"
+      ],
+      "Resource": "arn:aws:s3:::my-app-production/*"
+    },
+
+    {
+      "Sid": "CloudFrontCreateInvalidation",
+      "Effect": "Allow",
+      "Action": [
+        "cloudfront:CreateInvalidation",
+        "cloudfront:GetInvalidation",
+        "cloudfront:ListInvalidations"
+      ],
+      "Resource": "arn:aws:cloudfront::123456789012:distribution/EXXXXXXXXXXXXXXXXX"
+    },
+
+    {
+      "Sid": "CloudFrontReadDistribution",
+      "Effect": "Allow",
+      "Action": [
+        "cloudfront:GetDistribution",
+        "cloudfront:GetDistributionConfig",
+        "cloudfront:ListDistributions"
+      ],
+      "Resource": "arn:aws:cloudfront::123456789012:distribution/EXXXXXXXXXXXXXXXXX"
+    },
+
+    {
+      "Sid": "STSGetCallerIdentity",
+      "Effect": "Allow",
+      "Action": "sts:GetCallerIdentity",
+      "Resource": "*"
+    }
+
+  ]
+}

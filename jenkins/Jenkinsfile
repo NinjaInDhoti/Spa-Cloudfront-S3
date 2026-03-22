@@ -1,0 +1,359 @@
+// ============================================================
+// Jenkinsfile — SPA Deploy to S3 + CloudFront
+// ============================================================
+// Pipeline stages:
+//   1. Checkout
+//   2. Install dependencies
+//   3. Run tests
+//   4. Build SPA
+//   5. Assume AWS deploy role
+//   6. Sync build to S3
+//   7. Invalidate CloudFront cache (index.html only)
+//   8. Smoke test
+//   9. Notify
+// ============================================================
+
+pipeline {
+
+    agent {
+        label 'nodejs-agent'   // Jenkins agent with Node.js + AWS CLI installed
+    }
+
+    options {
+        timeout(time: 30, unit: 'MINUTES')
+        buildDiscarder(logRotator(numToKeepStr: '20'))
+        disableConcurrentBuilds()   // Prevent parallel deploys to same environment
+        timestamps()
+    }
+
+    parameters {
+        choice(
+            name: 'TARGET_ENV',
+            choices: ['production', 'staging'],
+            description: 'Target deployment environment'
+        )
+        booleanParam(
+            name: 'SKIP_TESTS',
+            defaultValue: false,
+            description: 'Skip test stage (use only for hotfixes)'
+        )
+        booleanParam(
+            name: 'FULL_INVALIDATION',
+            defaultValue: false,
+            description: 'Invalidate all CloudFront paths (/* instead of /index.html only)'
+        )
+    }
+
+    environment {
+        // Loaded from Jenkins credentials store — never hardcoded
+        AWS_REGION             = 'us-east-1'
+        DEPLOY_ROLE_ARN        = credentials("${params.TARGET_ENV}-deploy-role-arn")
+        S3_BUCKET              = credentials("${params.TARGET_ENV}-s3-bucket")
+        CF_DISTRIBUTION_ID     = credentials("${params.TARGET_ENV}-cf-distribution-id")
+        SLACK_WEBHOOK          = credentials('slack-webhook-url')
+
+        // Build config
+        NODE_VERSION           = '18'
+        BUILD_DIR              = 'build'
+
+        // Derived
+        DEPLOY_SESSION_NAME    = "jenkins-${env.JOB_NAME}-${env.BUILD_NUMBER}"
+    }
+
+    stages {
+
+        // ----------------------------------------------------------
+        stage('Checkout') {
+        // ----------------------------------------------------------
+            steps {
+                checkout scm
+                script {
+                    env.GIT_COMMIT_SHORT = sh(
+                        script: 'git rev-parse --short HEAD',
+                        returnStdout: true
+                    ).trim()
+                    env.GIT_COMMIT_MSG = sh(
+                        script: 'git log -1 --pretty=%s',
+                        returnStdout: true
+                    ).trim()
+                    echo "Building commit: ${env.GIT_COMMIT_SHORT} — ${env.GIT_COMMIT_MSG}"
+                }
+            }
+        }
+
+        // ----------------------------------------------------------
+        stage('Validate Environment') {
+        // ----------------------------------------------------------
+            steps {
+                sh '''
+                    echo "=== Environment Validation ==="
+                    node --version
+                    npm --version
+                    aws --version
+                    echo "Target: ${TARGET_ENV}"
+                    echo "Bucket: ${S3_BUCKET}"
+                    echo "Distribution: ${CF_DISTRIBUTION_ID}"
+                '''
+                sh 'chmod +x scripts/validate-env.sh && ./scripts/validate-env.sh'
+            }
+        }
+
+        // ----------------------------------------------------------
+        stage('Install Dependencies') {
+        // ----------------------------------------------------------
+            steps {
+                sh '''
+                    echo "=== Installing npm dependencies ==="
+                    npm ci --prefer-offline --no-audit
+                '''
+            }
+        }
+
+        // ----------------------------------------------------------
+        stage('Test') {
+        // ----------------------------------------------------------
+            when {
+                expression { return !params.SKIP_TESTS }
+            }
+            steps {
+                sh '''
+                    echo "=== Running tests ==="
+                    npm test -- --watchAll=false --ci --coverage
+                '''
+            }
+            post {
+                always {
+                    junit 'coverage/junit.xml'
+                    publishHTML(target: [
+                        allowMissing: false,
+                        alwaysLinkToLastBuild: true,
+                        keepAll: true,
+                        reportDir: 'coverage/lcov-report',
+                        reportFiles: 'index.html',
+                        reportName: 'Coverage Report'
+                    ])
+                }
+            }
+        }
+
+        // ----------------------------------------------------------
+        stage('Build SPA') {
+        // ----------------------------------------------------------
+            steps {
+                sh '''
+                    echo "=== Building SPA for ${TARGET_ENV} ==="
+                    npm run build
+                    echo "Build complete. Output directory contents:"
+                    ls -lh ${BUILD_DIR}/
+                    echo "Total build size:"
+                    du -sh ${BUILD_DIR}/
+                '''
+            }
+            post {
+                success {
+                    archiveArtifacts artifacts: "${BUILD_DIR}/**/*", fingerprint: true
+                }
+            }
+        }
+
+        // ----------------------------------------------------------
+        stage('Assume AWS Deploy Role') {
+        // ----------------------------------------------------------
+            steps {
+                withCredentials([
+                    [
+                        $class: 'AmazonWebServicesCredentialsBinding',
+                        credentialsId: 'aws-jenkins-base-credentials',
+                        accessKeyVariable: 'AWS_ACCESS_KEY_ID',
+                        secretKeyVariable: 'AWS_SECRET_ACCESS_KEY'
+                    ]
+                ]) {
+                    script {
+                        // Assume the deploy role (least-privilege, scoped to S3 + CloudFront)
+                        def stsOutput = sh(
+                            script: """
+                                aws sts assume-role \
+                                    --role-arn ${DEPLOY_ROLE_ARN} \
+                                    --role-session-name ${DEPLOY_SESSION_NAME} \
+                                    --duration-seconds 3600 \
+                                    --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' \
+                                    --output text
+                            """,
+                            returnStdout: true
+                        ).trim().split()
+
+                        env.DEPLOY_AWS_ACCESS_KEY_ID     = stsOutput[0]
+                        env.DEPLOY_AWS_SECRET_ACCESS_KEY = stsOutput[1]
+                        env.DEPLOY_AWS_SESSION_TOKEN     = stsOutput[2]
+
+                        echo "Successfully assumed deploy role. Session: ${DEPLOY_SESSION_NAME}"
+                    }
+                }
+            }
+        }
+
+        // ----------------------------------------------------------
+        stage('Deploy to S3') {
+        // ----------------------------------------------------------
+            steps {
+                withEnv([
+                    "AWS_ACCESS_KEY_ID=${env.DEPLOY_AWS_ACCESS_KEY_ID}",
+                    "AWS_SECRET_ACCESS_KEY=${env.DEPLOY_AWS_SECRET_ACCESS_KEY}",
+                    "AWS_SESSION_TOKEN=${env.DEPLOY_AWS_SESSION_TOKEN}"
+                ]) {
+                    sh '''
+                        echo "=== Deploying to S3: s3://${S3_BUCKET} ==="
+
+                        # Step 1: Upload hashed static assets (JS, CSS, images, fonts)
+                        # Long cache TTL (1 year) — safe because filenames change on every build
+                        echo "--- Uploading hashed assets (1-year cache) ---"
+                        aws s3 sync ${BUILD_DIR}/ s3://${S3_BUCKET}/ \
+                            --region ${AWS_REGION} \
+                            --exclude "index.html" \
+                            --exclude "*.map" \
+                            --cache-control "public, max-age=31536000, immutable" \
+                            --delete \
+                            --no-progress
+
+                        # Step 2: Upload index.html with no-cache
+                        # Must always be fresh so browsers pick up new hashed filenames
+                        echo "--- Uploading index.html (no-cache) ---"
+                        aws s3 cp ${BUILD_DIR}/index.html s3://${S3_BUCKET}/index.html \
+                            --region ${AWS_REGION} \
+                            --cache-control "no-cache, no-store, must-revalidate" \
+                            --content-type "text/html; charset=utf-8"
+
+                        # Step 3: Upload source maps separately (optional — restrict access via CF)
+                        # Uncomment if you want source maps in S3 but not publicly accessible
+                        # aws s3 sync ${BUILD_DIR}/ s3://${S3_BUCKET}/sourcemaps/ \
+                        #     --region ${AWS_REGION} \
+                        #     --include "*.map" \
+                        #     --cache-control "private, max-age=0"
+
+                        echo "--- S3 sync complete ---"
+                        echo "Bucket contents (top-level):"
+                        aws s3 ls s3://${S3_BUCKET}/ --region ${AWS_REGION}
+                    '''
+                }
+            }
+        }
+
+        // ----------------------------------------------------------
+        stage('Invalidate CloudFront Cache') {
+        // ----------------------------------------------------------
+            steps {
+                withEnv([
+                    "AWS_ACCESS_KEY_ID=${env.DEPLOY_AWS_ACCESS_KEY_ID}",
+                    "AWS_SECRET_ACCESS_KEY=${env.DEPLOY_AWS_SECRET_ACCESS_KEY}",
+                    "AWS_SESSION_TOKEN=${env.DEPLOY_AWS_SESSION_TOKEN}"
+                ]) {
+                    script {
+                        def invalidationPaths = params.FULL_INVALIDATION ? '"/*"' : '"/index.html"'
+                        def invalidationRef   = "deploy-${env.GIT_COMMIT_SHORT}-${env.BUILD_NUMBER}"
+
+                        echo "Invalidating CloudFront paths: ${invalidationPaths}"
+                        echo "Distribution: ${CF_DISTRIBUTION_ID}"
+
+                        def invalidationOutput = sh(
+                            script: """
+                                aws cloudfront create-invalidation \
+                                    --distribution-id ${CF_DISTRIBUTION_ID} \
+                                    --paths ${invalidationPaths} \
+                                    --query 'Invalidation.Id' \
+                                    --output text
+                            """,
+                            returnStdout: true
+                        ).trim()
+
+                        env.CF_INVALIDATION_ID = invalidationOutput
+                        echo "Invalidation created: ${env.CF_INVALIDATION_ID}"
+
+                        // Wait for invalidation to complete (optional — usually ~30–60s)
+                        echo "Waiting for invalidation to complete..."
+                        sh """
+                            aws cloudfront wait invalidation-completed \
+                                --distribution-id ${CF_DISTRIBUTION_ID} \
+                                --id ${env.CF_INVALIDATION_ID}
+                        """
+                        echo "CloudFront cache invalidation complete."
+                    }
+                }
+            }
+        }
+
+        // ----------------------------------------------------------
+        stage('Smoke Test') {
+        // ----------------------------------------------------------
+            steps {
+                withEnv([
+                    "AWS_ACCESS_KEY_ID=${env.DEPLOY_AWS_ACCESS_KEY_ID}",
+                    "AWS_SECRET_ACCESS_KEY=${env.DEPLOY_AWS_SECRET_ACCESS_KEY}",
+                    "AWS_SESSION_TOKEN=${env.DEPLOY_AWS_SESSION_TOKEN}"
+                ]) {
+                    script {
+                        // Get the CloudFront domain name for this distribution
+                        def cfDomain = sh(
+                            script: """
+                                aws cloudfront get-distribution \
+                                    --id ${CF_DISTRIBUTION_ID} \
+                                    --query 'Distribution.DomainName' \
+                                    --output text
+                            """,
+                            returnStdout: true
+                        ).trim()
+
+                        echo "Smoke testing: https://${cfDomain}"
+
+                        sh """
+                            HTTP_CODE=\$(curl -s -o /dev/null -w "%{http_code}" https://${cfDomain}/)
+                            echo "HTTP status: \$HTTP_CODE"
+                            if [ "\$HTTP_CODE" != "200" ]; then
+                                echo "Smoke test FAILED — expected 200, got \$HTTP_CODE"
+                                exit 1
+                            fi
+                            echo "Smoke test PASSED"
+                        """
+                    }
+                }
+            }
+        }
+
+    } // end stages
+
+    post {
+
+        success {
+            echo "Deployment successful — commit ${env.GIT_COMMIT_SHORT} is live."
+            sh """
+                curl -s -X POST ${SLACK_WEBHOOK} \
+                -H 'Content-type: application/json' \
+                -d '{
+                    "text": ":white_check_mark: *${APP_NAME:-SPA}* deployed to *${params.TARGET_ENV}* successfully.\\nCommit: `${env.GIT_COMMIT_SHORT}` — ${env.GIT_COMMIT_MSG}\\nBuild: <${env.BUILD_URL}|#${env.BUILD_NUMBER}>"
+                }'
+            """ || true
+        }
+
+        failure {
+            echo "Deployment FAILED."
+            sh """
+                curl -s -X POST ${SLACK_WEBHOOK} \
+                -H 'Content-type: application/json' \
+                -d '{
+                    "text": ":x: *${APP_NAME:-SPA}* deployment to *${params.TARGET_ENV}* FAILED.\\nCommit: `${env.GIT_COMMIT_SHORT}`\\nBuild: <${env.BUILD_URL}|#${env.BUILD_NUMBER}>"
+                }'
+            """ || true
+        }
+
+        cleanup {
+            // Clear assumed-role credentials from environment
+            script {
+                env.DEPLOY_AWS_ACCESS_KEY_ID     = ''
+                env.DEPLOY_AWS_SECRET_ACCESS_KEY = ''
+                env.DEPLOY_AWS_SESSION_TOKEN     = ''
+            }
+            cleanWs()
+        }
+
+    }
+
+}

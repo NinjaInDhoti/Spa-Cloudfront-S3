@@ -1,0 +1,193 @@
+// ============================================================
+// Jenkinsfile.rollback — Restore previous SPA deployment
+// ============================================================
+// How rollback works:
+//   Because all SPA assets are content-hashed, previous build
+//   files still exist in S3 (the --delete flag only removes
+//   files not present in the CURRENT build, not old versions).
+//
+//   Rollback re-uploads the previous index.html, which
+//   references the old hashed asset filenames. Those files
+//   are still in S3. A CloudFront invalidation makes the
+//   old index.html live globally within ~60 seconds.
+//
+// Requirements:
+//   - index.html from previous build must be archived in Jenkins
+//   - OR previous build artifacts must be in S3 versioning history
+// ============================================================
+
+pipeline {
+
+    agent {
+        label 'nodejs-agent'
+    }
+
+    options {
+        timeout(time: 15, unit: 'MINUTES')
+        disableConcurrentBuilds()
+        timestamps()
+    }
+
+    parameters {
+        choice(
+            name: 'TARGET_ENV',
+            choices: ['production', 'staging'],
+            description: 'Environment to roll back'
+        )
+        string(
+            name: 'ROLLBACK_BUILD_NUMBER',
+            defaultValue: '',
+            description: 'Jenkins build number to roll back to (leave empty for previous build)'
+        )
+    }
+
+    environment {
+        AWS_REGION         = 'us-east-1'
+        DEPLOY_ROLE_ARN    = credentials("${params.TARGET_ENV}-deploy-role-arn")
+        S3_BUCKET          = credentials("${params.TARGET_ENV}-s3-bucket")
+        CF_DISTRIBUTION_ID = credentials("${params.TARGET_ENV}-cf-distribution-id")
+        SLACK_WEBHOOK      = credentials('slack-webhook-url')
+        DEPLOY_SESSION     = "jenkins-rollback-${env.BUILD_NUMBER}"
+    }
+
+    stages {
+
+        stage('Determine Rollback Target') {
+            steps {
+                script {
+                    if (params.ROLLBACK_BUILD_NUMBER?.trim()) {
+                        env.TARGET_BUILD = params.ROLLBACK_BUILD_NUMBER
+                    } else {
+                        // Auto-detect: find the last successful build before this one
+                        def lastSuccessful = currentBuild.previousSuccessfulBuild
+                        if (!lastSuccessful) {
+                            error "No previous successful build found. Cannot auto-rollback."
+                        }
+                        env.TARGET_BUILD = lastSuccessful.number.toString()
+                    }
+                    echo "Rolling back ${params.TARGET_ENV} to build #${env.TARGET_BUILD}"
+                }
+            }
+        }
+
+        stage('Retrieve Previous index.html') {
+            steps {
+                script {
+                    // Copy archived index.html from the target build
+                    copyArtifacts(
+                        projectName: env.JOB_NAME,
+                        selector: specific(env.TARGET_BUILD),
+                        filter: 'build/index.html',
+                        target: 'rollback-artifact/',
+                        flatten: true
+                    )
+                    sh 'ls -lh rollback-artifact/'
+                    echo "Retrieved index.html from build #${env.TARGET_BUILD}"
+                }
+            }
+        }
+
+        stage('Assume AWS Deploy Role') {
+            steps {
+                withCredentials([[
+                    $class: 'AmazonWebServicesCredentialsBinding',
+                    credentialsId: 'aws-jenkins-base-credentials',
+                    accessKeyVariable: 'AWS_ACCESS_KEY_ID',
+                    secretKeyVariable: 'AWS_SECRET_ACCESS_KEY'
+                ]]) {
+                    script {
+                        def sts = sh(
+                            script: """
+                                aws sts assume-role \
+                                    --role-arn ${DEPLOY_ROLE_ARN} \
+                                    --role-session-name ${DEPLOY_SESSION} \
+                                    --duration-seconds 1800 \
+                                    --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' \
+                                    --output text
+                            """,
+                            returnStdout: true
+                        ).trim().split()
+
+                        env.DEPLOY_AWS_ACCESS_KEY_ID     = sts[0]
+                        env.DEPLOY_AWS_SECRET_ACCESS_KEY = sts[1]
+                        env.DEPLOY_AWS_SESSION_TOKEN     = sts[2]
+                    }
+                }
+            }
+        }
+
+        stage('Restore index.html to S3') {
+            steps {
+                withEnv([
+                    "AWS_ACCESS_KEY_ID=${env.DEPLOY_AWS_ACCESS_KEY_ID}",
+                    "AWS_SECRET_ACCESS_KEY=${env.DEPLOY_AWS_SECRET_ACCESS_KEY}",
+                    "AWS_SESSION_TOKEN=${env.DEPLOY_AWS_SESSION_TOKEN}"
+                ]) {
+                    sh '''
+                        echo "=== Restoring index.html from build #${TARGET_BUILD} ==="
+                        aws s3 cp rollback-artifact/index.html s3://${S3_BUCKET}/index.html \
+                            --region ${AWS_REGION} \
+                            --cache-control "no-cache, no-store, must-revalidate" \
+                            --content-type "text/html; charset=utf-8"
+                        echo "index.html restored."
+                    '''
+                }
+            }
+        }
+
+        stage('Invalidate CloudFront') {
+            steps {
+                withEnv([
+                    "AWS_ACCESS_KEY_ID=${env.DEPLOY_AWS_ACCESS_KEY_ID}",
+                    "AWS_SECRET_ACCESS_KEY=${env.DEPLOY_AWS_SECRET_ACCESS_KEY}",
+                    "AWS_SESSION_TOKEN=${env.DEPLOY_AWS_SESSION_TOKEN}"
+                ]) {
+                    sh '''
+                        echo "=== Invalidating CloudFront /index.html ==="
+                        INVALIDATION_ID=$(aws cloudfront create-invalidation \
+                            --distribution-id ${CF_DISTRIBUTION_ID} \
+                            --paths "/index.html" \
+                            --query 'Invalidation.Id' \
+                            --output text)
+                        echo "Invalidation ID: $INVALIDATION_ID"
+                        aws cloudfront wait invalidation-completed \
+                            --distribution-id ${CF_DISTRIBUTION_ID} \
+                            --id $INVALIDATION_ID
+                        echo "Rollback is live."
+                    '''
+                }
+            }
+        }
+
+    }
+
+    post {
+        success {
+            sh """
+                curl -s -X POST ${SLACK_WEBHOOK} \
+                -H 'Content-type: application/json' \
+                -d '{
+                    "text": ":rewind: *Rollback complete* — ${params.TARGET_ENV} restored to build #${env.TARGET_BUILD}. Build: <${env.BUILD_URL}|#${env.BUILD_NUMBER}>"
+                }'
+            """ || true
+        }
+        failure {
+            sh """
+                curl -s -X POST ${SLACK_WEBHOOK} \
+                -H 'Content-type: application/json' \
+                -d '{
+                    "text": ":sos: *Rollback FAILED* for ${params.TARGET_ENV}. Manual intervention required. Build: <${env.BUILD_URL}|#${env.BUILD_NUMBER}>"
+                }'
+            """ || true
+        }
+        cleanup {
+            script {
+                env.DEPLOY_AWS_ACCESS_KEY_ID     = ''
+                env.DEPLOY_AWS_SECRET_ACCESS_KEY = ''
+                env.DEPLOY_AWS_SESSION_TOKEN     = ''
+            }
+            cleanWs()
+        }
+    }
+
+}

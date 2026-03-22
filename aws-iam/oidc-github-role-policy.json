@@ -1,0 +1,45 @@
+{
+  "_comment": "Trust policy for GitHub Actions OIDC — use instead of Jenkins trust policy if deploying from GitHub Actions.",
+  "_instructions": [
+    "Step 1: Create an OIDC provider in IAM for token.actions.githubusercontent.com",
+    "  aws iam create-open-id-connect-provider \\",
+    "    --url https://token.actions.githubusercontent.com \\",
+    "    --client-id-list sts.amazonaws.com \\",
+    "    --thumbprint-list 6938fd4d98bab03faadb97b34396831e3780aea1",
+    "",
+    "Step 2: Create the role with this trust policy.",
+    "  Replace your-org/your-repo with your GitHub org and repo name.",
+    "  Replace 123456789012 with your AWS Account ID.",
+    "",
+    "Step 3: Attach deploy-role-policy.json as the permissions policy.",
+    "",
+    "Step 4: In your GitHub Actions workflow, use:",
+    "  permissions:",
+    "    id-token: write",
+    "    contents: read",
+    "  - uses: aws-actions/configure-aws-credentials@v4",
+    "    with:",
+    "      role-to-assume: arn:aws:iam::123456789012:role/spa-github-deploy-role",
+    "      aws-region: us-east-1"
+  ],
+
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AllowGitHubActionsOIDC",
+      "Effect": "Allow",
+      "Principal": {
+        "Federated": "arn:aws:iam::123456789012:oidc-provider/token.actions.githubusercontent.com"
+      },
+      "Action": "sts:AssumeRoleWithWebIdentity",
+      "Condition": {
+        "StringEquals": {
+          "token.actions.githubusercontent.com:aud": "sts.amazonaws.com"
+        },
+        "StringLike": {
+          "token.actions.githubusercontent.com:sub": "repo:your-org/your-repo:ref:refs/heads/main"
+        }
+      }
+    }
+  ]
+}

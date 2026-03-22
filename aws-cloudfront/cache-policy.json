@@ -1,0 +1,43 @@
+{
+  "_comment": "Custom CloudFront cache policy optimized for SPA static assets.",
+  "_instructions": [
+    "Create via:",
+    "  aws cloudfront create-cache-policy \\",
+    "    --cache-policy-config file://cache-policy.json",
+    "",
+    "Note the returned ID and use it as CachePolicyId in distribution-config.json.",
+    "",
+    "This policy is tuned for a SPA with content-hashed assets:",
+    "  - Long TTL for hashed assets (JS, CSS, images) — 1 year",
+    "  - index.html is uploaded with Cache-Control: no-cache so browsers bypass this",
+    "  - Gzip + Brotli compression enabled",
+    "  - Query strings not forwarded (SPA assets don't use them)"
+  ],
+
+  "CachePolicyConfig": {
+    "Name": "spa-static-assets-policy",
+    "Comment": "Optimized cache policy for SPA static assets served via S3+CloudFront",
+
+    "DefaultTTL": 86400,
+    "MaxTTL": 31536000,
+    "MinTTL": 0,
+
+    "ParametersInCacheKeyAndForwardedToOrigin": {
+      "EnableAcceptEncodingGzip": true,
+      "EnableAcceptEncodingBrotli": true,
+
+      "HeadersConfig": {
+        "HeaderBehavior": "none"
+      },
+
+      "CookiesConfig": {
+        "CookieBehavior": "none"
+      },
+
+      "QueryStringsConfig": {
+        "QueryStringBehavior": "none",
+        "_comment": "SPA static assets never use query strings. Excluding them maximises cache hit rate."
+      }
+    }
+  }
+}

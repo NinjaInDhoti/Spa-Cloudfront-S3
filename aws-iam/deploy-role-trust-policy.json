@@ -1,0 +1,28 @@
+{
+  "_comment": "Trust policy for spa-deploy-role. Allows Jenkins EC2 instance to assume this role.",
+  "_instructions": [
+    "Replace JENKINS_INSTANCE_ROLE_ARN with the ARN of your Jenkins server's EC2 instance role.",
+    "Optionally add a Condition on aws:PrincipalTag to restrict to specific Jenkins jobs.",
+    "If using GitHub Actions OIDC instead of Jenkins, use oidc-github-role-policy.json."
+  ],
+
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AllowJenkinsToAssume",
+      "Effect": "Allow",
+      "Principal": {
+        "AWS": "arn:aws:iam::123456789012:role/jenkins-instance-role"
+      },
+      "Action": "sts:AssumeRole",
+      "Condition": {
+        "StringEquals": {
+          "sts:ExternalId": "spa-deploy-jenkins"
+        },
+        "Bool": {
+          "aws:MultiFactorAuthPresent": "false"
+        }
+      }
+    }
+  ]
+}

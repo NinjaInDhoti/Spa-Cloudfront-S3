@@ -1,0 +1,113 @@
+{
+  "_comment": "CloudFront distribution configuration for SPA hosting.",
+  "_instructions": [
+    "Replace my-app-production.s3.us-east-1.amazonaws.com with your bucket's regional domain.",
+    "Replace your-app.com with your custom domain name.",
+    "Replace CERTIFICATE_ARN with your ACM certificate ARN (must be in us-east-1 for CloudFront).",
+    "Replace OAC_ID with the ID from: aws cloudfront create-origin-access-control",
+    "",
+    "Create the distribution via:",
+    "  aws cloudfront create-distribution \\",
+    "    --distribution-config file://distribution-config.json",
+    "",
+    "To get your ACM certificate ARN:",
+    "  aws acm request-certificate \\",
+    "    --domain-name your-app.com \\",
+    "    --validation-method DNS \\",
+    "    --region us-east-1",
+    "",
+    "To create an Origin Access Control:",
+    "  aws cloudfront create-origin-access-control \\",
+    "    --origin-access-control-config \\",
+    "      'Name=spa-oac,SigningProtocol=sigv4,SigningBehavior=always,OriginAccessControlOriginType=s3'"
+  ],
+
+  "CallerReference": "spa-cloudfront-distribution-v1",
+  "Comment": "SPA distribution — my-app-production",
+  "Enabled": true,
+  "HttpVersion": "http2and3",
+  "IsIPV6Enabled": true,
+  "PriceClass": "PriceClass_All",
+
+  "Aliases": {
+    "Quantity": 2,
+    "Items": [
+      "your-app.com",
+      "www.your-app.com"
+    ]
+  },
+
+  "ViewerCertificate": {
+    "ACMCertificateArn": "arn:aws:acm:us-east-1:123456789012:certificate/CERTIFICATE_ARN",
+    "SSLSupportMethod": "sni-only",
+    "MinimumProtocolVersion": "TLSv1.2_2021",
+    "CertificateSource": "acm"
+  },
+
+  "Origins": {
+    "Quantity": 1,
+    "Items": [
+      {
+        "Id": "S3-my-app-production",
+        "DomainName": "my-app-production.s3.us-east-1.amazonaws.com",
+        "OriginAccessControlId": "OAC_ID",
+        "S3OriginConfig": {
+          "OriginAccessIdentity": ""
+        },
+        "ConnectionAttempts": 3,
+        "ConnectionTimeout": 10
+      }
+    ]
+  },
+
+  "DefaultRootObject": "index.html",
+
+  "DefaultCacheBehavior": {
+    "TargetOriginId": "S3-my-app-production",
+    "ViewerProtocolPolicy": "redirect-to-https",
+    "AllowedMethods": {
+      "Quantity": 2,
+      "Items": ["GET", "HEAD"],
+      "CachedMethods": {
+        "Quantity": 2,
+        "Items": ["GET", "HEAD"]
+      }
+    },
+    "Compress": true,
+    "CachePolicyId": "658327ea-f89d-4fab-a63d-7e88639e58f6",
+    "_comment_cache_policy": "658327ea = AWS Managed CachingOptimized policy. Replace with custom cache-policy ID if using cache-policy.json",
+    "ResponseHeadersPolicyId": "67f7725c-6f97-4210-82d7-5512b31e9d03",
+    "_comment_headers_policy": "67f7725c = AWS Managed SecurityHeadersPolicy (HSTS, X-Frame-Options, etc.)"
+  },
+
+  "CustomErrorResponses": {
+    "Quantity": 2,
+    "Items": [
+      {
+        "ErrorCode": 403,
+        "ResponsePagePath": "/index.html",
+        "ResponseCode": "200",
+        "ErrorCachingMinTTL": 0,
+        "_comment": "S3 returns 403 (not 404) for missing objects when OAC is in use"
+      },
+      {
+        "ErrorCode": 404,
+        "ResponsePagePath": "/index.html",
+        "ResponseCode": "200",
+        "ErrorCachingMinTTL": 0,
+        "_comment": "Redirect all 404s to index.html so React Router handles routing"
+      }
+    ]
+  },
+
+  "Logging": {
+    "Enabled": false,
+    "_comment": "Set Enabled=true and provide a Bucket and Prefix to enable access logging",
+    "Bucket": "",
+    "Prefix": "",
+    "IncludeCookies": false
+  },
+
+  "WebACLId": "",
+  "_comment_waf": "Optional: set to your AWS WAF WebACL ARN (us-east-1) to enable WAF on this distribution"
+}

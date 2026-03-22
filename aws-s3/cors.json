@@ -1,0 +1,40 @@
+{
+  "_comment": "CORS configuration for the SPA S3 bucket.",
+  "_instructions": [
+    "Apply via:",
+    "  aws s3api put-bucket-cors \\",
+    "    --bucket my-app-production \\",
+    "    --cors-configuration file://cors.json",
+    "",
+    "For a SPA served purely through CloudFront, CORS on S3 is not strictly required",
+    "because browsers talk to CloudFront, not S3 directly. Include this if you have",
+    "any direct S3 access patterns (e.g., presigned URLs, direct font/asset fetches)."
+  ],
+
+  "CORSRules": [
+    {
+      "ID": "spa-cloudfront-cors",
+      "AllowedOrigins": [
+        "https://your-app.com",
+        "https://www.your-app.com",
+        "https://staging.your-app.com"
+      ],
+      "AllowedMethods": [
+        "GET",
+        "HEAD"
+      ],
+      "AllowedHeaders": [
+        "Authorization",
+        "Content-Type",
+        "Origin",
+        "Accept"
+      ],
+      "ExposeHeaders": [
+        "ETag",
+        "Content-Length",
+        "Content-Type"
+      ],
+      "MaxAgeSeconds": 86400
+    }
+  ]
+}
